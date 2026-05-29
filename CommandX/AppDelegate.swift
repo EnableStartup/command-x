@@ -5,9 +5,27 @@
 
 import Cocoa
 import UserNotifications
-import ApplicationServices
-import CoreGraphics
 import SwiftUI
+import os
+
+private let logger = Logger(subsystem: "enablestartup.CommandX", category: "main")
+
+// MARK: - Timing / retry constants
+
+/// Number of times to retry launching Finder before giving up.
+private let finderLaunchRetryAttempts = 20
+/// Seconds to wait between Finder-launch retry attempts.
+private let finderLaunchRetryDelay: TimeInterval = 0.5
+
+/// Number of times to retry the AppleScript selection query while Finder is still starting.
+private let finderSelectionPollAttempts = 10
+/// Seconds to wait between Finder-selection poll attempts.
+private let finderSelectionPollDelay: TimeInterval = 0.75
+
+/// Number of times to retry launching System Events before giving up.
+private let systemEventsLaunchRetryAttempts = 10
+/// Seconds to wait between System Events launch retry attempts.
+private let systemEventsLaunchRetryDelay: TimeInterval = 0.5
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem?
@@ -17,17 +35,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var workspaceNotificationCenter: NotificationCenter?
     
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Register default values so bool(forKey:) returns the correct fallback
+        // without needing nil-coalescing at every read site.
+        UserDefaults.standard.register(defaults: ["cutSoundEnabled": true])
+
         // Check if this is first launch
         let isFirstLaunch = !UserDefaults.standard.bool(forKey: "hasLaunchedBefore")
         if isFirstLaunch {
             UserDefaults.standard.set(true, forKey: "hasLaunchedBefore")
-            // Set default launch at login to true
-            UserDefaults.standard.set(true, forKey: "launchAtLogin")
             // Request permissions on first launch
             requestInitialPermissions()
-            
-            // Set launch at login for first launch
-            LaunchAtLoginManager.shared.isEnabled = true
+            // Launch at Login defaults to off; the user can enable it from Settings.
         }
         
         // Check accessibility permission status
@@ -66,6 +84,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        HotKeyManager.shared.unregisterHotKeys()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
     @objc func togglePopover(_ sender: Any?) {
         if let button = statusItem?.button {
             if popover?.isShown == true {
@@ -78,7 +101,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handleCut() {
         // Hotkey triggered
-        print("handleCut: Command+X pressed")
+        logger.debug("handleCut: Command+X pressed")
         
         // Double-check that Finder is running and frontmost (should already be true since hotkeys are only registered then)
         let finderRunning = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "com.apple.finder" }
@@ -86,12 +109,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let isFinderFrontmost = frontApp?.bundleIdentifier == "com.apple.finder"
         
         if !finderRunning || !isFinderFrontmost {
-            print("Finder not active, ignoring cut command")
+            logger.debug("Finder not active, ignoring cut command")
             return
         }
         
         // Play sound if enabled
-        let soundEnabled = UserDefaults.standard.object(forKey: "cutSoundEnabled") as? Bool ?? true
+        let soundEnabled = UserDefaults.standard.bool(forKey: "cutSoundEnabled")
         if soundEnabled {
             NSSound(named: NSSound.Name("Funk"))?.play()
         }
@@ -109,10 +132,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let config = NSWorkspace.OpenConfiguration()
             NSWorkspace.shared.openApplication(at: finderURL, configuration: config, completionHandler: nil)
         }
-        // Wait and retry up to 20 times (10 seconds total)
-        if retryCount < 20 {
-            NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: "Waiting for Finder to launch... (\(retryCount+1)/20)")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        // Wait and retry up to finderLaunchRetryAttempts times
+        if retryCount < finderLaunchRetryAttempts {
+            NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: "Waiting for Finder to launch... (\(retryCount+1)/\(finderLaunchRetryAttempts))")
+            DispatchQueue.main.asyncAfter(deadline: .now() + finderLaunchRetryDelay) {
                 self.ensureFinderIsRunningAndCut(retryCount: retryCount + 1)
             }
         } else {
@@ -142,7 +165,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             end if
             set output to ""
             repeat with f in sel
-                set output to output & POSIX path of (f as alias) & "\n"
+                set output to output & POSIX path of (f as alias) & "\0"
             end repeat
             return output
         end tell
@@ -154,8 +177,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: "No files or folders selected in Finder.")
                 } else {
                     // Parse POSIX paths and set pasteboard with URLs and cut flag
-                    let paths = output.split(separator: "\n").map { String($0) }.filter { !$0.isEmpty }
-                    let urls = paths.map { URL(fileURLWithPath: $0) }
+                    let urls = parseFinderPaths(output)
                     if !urls.isEmpty {
                         // Store in our manager
                         FileOperationManager.shared.cut(urls: urls)
@@ -172,26 +194,32 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: "No files or folders selected in Finder.")
                     }
                 }
-            } else if let errorDict = error, let errorNum = errorDict[NSAppleScript.errorNumber] as? Int, errorNum == -600, retryCount < 10 {
+            } else if let errorDict = error, let errorNum = errorDict[NSAppleScript.errorNumber] as? Int, errorNum == -600, retryCount < finderSelectionPollAttempts {
                 // Finder not running yet, retry after delay
-                NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: "Finder not running yet, retrying \(retryCount+1)/10...")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) {
+                NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: "Finder not running yet, retrying \(retryCount+1)/\(finderSelectionPollAttempts)...")
+                DispatchQueue.main.asyncAfter(deadline: .now() + finderSelectionPollDelay) {
                     self.tryGetFinderSelectionAndCut(retryCount: retryCount + 1)
                 }
                 return
-            } else if let error = error {
-                let msg = "AppleScript error: \(error)"
-                print(msg)
-                // Post full error dictionary to UI for debugging
-                let fullError = String(describing: error)
-                NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: fullError)
-                showUserNotification(title: "Command X", message: "Failed to get Finder selection. AppleScript error.")
-                // Notify UI to show permission alert
-                NotificationCenter.default.post(name: Notification.Name("CommandXPermissionError"), object: nil)
+            } else if let errorDict = error {
+                let errorNum = errorDict[NSAppleScript.errorNumber] as? Int ?? 0
+                let errorMsg = errorDict[NSAppleScript.errorMessage] as? String ?? String(describing: errorDict)
+                logger.error("AppleScript error \(errorNum): \(errorMsg)")
+                if errorNum == -1743 {
+                    // errAEEventNotPermitted: app lacks Automation permission for Finder.
+                    let msg = "Grant CommandX permission to control Finder in System Settings → Privacy & Security → Automation."
+                    showUserNotification(title: "Command X – Permission Required", message: msg)
+                    NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: msg)
+                    NotificationCenter.default.post(name: Notification.Name("CommandXPermissionError"), object: nil)
+                } else {
+                    NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: "AppleScript error \(errorNum): \(errorMsg)")
+                    showUserNotification(title: "Command X", message: "Failed to get Finder selection. AppleScript error \(errorNum).")
+                    NotificationCenter.default.post(name: Notification.Name("CommandXPermissionError"), object: nil)
+                }
             }
         } else {
             let msg = "Failed to create AppleScript"
-            print(msg)
+            logger.error("Failed to create AppleScript")
             showUserNotification(title: "Command X", message: msg)
             NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: msg)
         }
@@ -228,7 +256,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let frontAppName = frontApp?.localizedName ?? "(none)"
         let frontAppBundle = frontApp?.bundleIdentifier ?? "(unknown)"
         let msg = "Diagnostics: frontmost=\(frontAppName) [\(frontAppBundle)], cutFlag=\(cutFlag.isEmpty ? "no" : "yes")"
-        print(msg)
+        logger.debug("Diagnostics: frontmost=\(frontAppName) [\(frontAppBundle)], cutFlag=\(cutFlag.isEmpty ? "no" : "yes")")
         NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: msg)
     }
 
@@ -243,9 +271,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let config = NSWorkspace.OpenConfiguration()
             NSWorkspace.shared.openApplication(at: seURL, configuration: config, completionHandler: nil)
         }
-        if retryCount < 10 {
-            NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: "Waiting for System Events to launch... (\(retryCount+1)/10)")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        if retryCount < systemEventsLaunchRetryAttempts {
+            NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: "Waiting for System Events to launch... (\(retryCount+1)/\(systemEventsLaunchRetryAttempts))")
+            DispatchQueue.main.asyncAfter(deadline: .now() + systemEventsLaunchRetryDelay) {
                 self.ensureSystemEventsRunning(retryCount: retryCount + 1, completion: completion)
             }
         } else {
@@ -253,21 +281,44 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func runAppleScript(_ source: String) -> String? {
-        if let script = NSAppleScript(source: source) {
-            var error: NSDictionary?
-            let result = script.executeAndReturnError(&error)
-            if error == nil {
-                return result.stringValue
-            } else {
-                print("AppleScript error: \(error!)")
+    /// Errors surfaced from `runAppleScript(_:)`.
+    enum AppleScriptError: LocalizedError {
+        /// The AppleScript source could not be compiled.
+        case compilationFailed
+        /// The script executed but returned an Apple Events error.
+        case executionFailed(code: Int, message: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .compilationFailed:
+                return "AppleScript compilation failed."
+            case .executionFailed(let code, let message):
+                return "AppleScript error \(code): \(message)"
             }
         }
-        return nil
+    }
+
+    /// Run an AppleScript source string and return the string result, or a typed error.
+    ///
+    /// Error code -1743 (`errAEEventNotPermitted`) means the user has not granted
+    /// Automation permission for this app in System Settings → Privacy & Security → Automation.
+    private func runAppleScript(_ source: String) -> Result<String, Error> {
+        guard let script = NSAppleScript(source: source) else {
+            return .failure(AppleScriptError.compilationFailed)
+        }
+        var errorDict: NSDictionary?
+        let result = script.executeAndReturnError(&errorDict)
+        if let errorDict = errorDict {
+            let code = (errorDict[NSAppleScript.errorNumber] as? Int) ?? 0
+            let message = (errorDict[NSAppleScript.errorMessage] as? String) ?? String(describing: errorDict)
+            logger.error("AppleScript error \(code): \(message)")
+            return .failure(AppleScriptError.executionFailed(code: code, message: message))
+        }
+        return .success(result.stringValue ?? "")
     }
 
     private func handlePaste() {
-        print("handlePaste: Command+V pressed")
+        logger.debug("handlePaste: Command+V pressed")
         NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: "Command+V pressed")
         logPasteDiagnostics()
         let pb = NSPasteboard.general
@@ -304,102 +355,69 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 end try
             end tell
             """
-            if let targetPath = runAppleScript(targetScript), !targetPath.isEmpty {
+            switch runAppleScript(targetScript) {
+            case .success(let targetPath) where !targetPath.isEmpty:
                 let targetURL = URL(fileURLWithPath: targetPath)
+                var failedNames: [String] = []
                 for url in fileURLs {
                     let dest = targetURL.appendingPathComponent(url.lastPathComponent)
                     do {
                         try FileManager.default.moveItem(at: url, to: dest)
                     } catch {
-                        print("Failed to move \(url) to \(dest): \(error)")
+                        logger.error("Failed to move \(url) to \(dest): \(error)")
+                        failedNames.append(url.lastPathComponent)
                     }
+                }
+                if !failedNames.isEmpty {
+                    let list = failedNames.joined(separator: ", ")
+                    let msg = "Failed to move: \(list)"
+                    showUserNotification(title: "Command X – Move Failed", message: msg)
+                    NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: msg)
                 }
                 // Clear the cut flag
                 pb.setString("", forType: NSPasteboard.PasteboardType("com.apple.finder.cut"))
                 FileOperationManager.shared.clear()
+
+            case .failure(let error as AppleScriptError):
+                // errAEEventNotPermitted (-1743): app is not allowed to control Finder.
+                if case .executionFailed(let code, _) = error, code == -1743 {
+                    let msg = "Grant CommandX permission to control Finder in System Settings → Privacy & Security → Automation."
+                    logger.error("AppleScript permission denied (-1743) getting Finder target folder")
+                    showUserNotification(title: "Command X – Permission Required", message: msg)
+                    NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: msg)
+                    NotificationCenter.default.post(name: Notification.Name("CommandXPermissionError"), object: nil)
+                } else {
+                    let msg = "Failed to get Finder target folder: \(error.localizedDescription)"
+                    logger.error("Failed to get Finder target folder: \(error.localizedDescription)")
+                    NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: msg)
+                }
+
+            case .failure(let error):
+                let msg = "Failed to get Finder target folder: \(error.localizedDescription)"
+                logger.error("Failed to get Finder target folder: \(error.localizedDescription)")
+                NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: msg)
+
+            default:
+                // Empty path — no Finder window open or no recognisable location.
+                let msg = "No Finder window open; cannot determine paste destination."
+                logger.info("No Finder window open; cannot determine paste destination.")
+                NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: msg)
+            }
+        }
+
+        // Hotkeys are only registered while Finder is frontmost (see updateFinderStatus()),
+        // so if Finder is not front or there is no cut flag, there is nothing to do.
+        guard isFinderFront && !cutFlag.isEmpty && finderRunning else {
+            logger.debug("handlePaste: Finder not frontmost or no cut flag — ignoring")
+            return
+        }
+
+        ensureSystemEventsRunning { ok in
+            if ok {
+                performMovePaste()
             } else {
-                let msg = "Failed to get Finder target folder"
-                print(msg)
+                let msg = "System Events is not running or could not be launched. Grant Automation/Accessibility permissions and try again."
                 NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: msg)
-            }
-        }
-
-        func performForwardPaste() {
-            print("Performing forward paste")
-            // Check accessibility permission
-            if !AXIsProcessTrusted() {
-                let msg = "Accessibility permission required for forward paste. Grant in System Settings > Privacy & Security > Accessibility."
-                showUserNotification(title: "Permission Required", message: msg)
-                NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: msg)
-                // Also show alert dialog with option to open System Settings
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = "Permission Required"
-                    alert.informativeText = "Command X needs Accessibility permission to forward Command+V to other applications. Would you like to open System Settings to grant this permission?"
-                    alert.alertStyle = .informational
-                    alert.addButton(withTitle: "Open System Settings")
-                    alert.addButton(withTitle: "Cancel")
-                    
-                    let response = alert.runModal()
-                    if response == .alertFirstButtonReturn {
-                        // Open System Settings > Privacy & Security > Accessibility
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                }
-                return
-            }
-            // Temporarily unregister hotkeys to avoid recursion
-            HotKeyManager.shared.unregisterHotKeys()
-            print("Hotkeys unregistered")
-            // Get frontmost app PID
-            let frontApp = NSWorkspace.shared.frontmostApplication
-            guard let pid = frontApp?.processIdentifier else {
-                print("Failed to get frontmost app PID for paste")
-                // Re-register hotkeys
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    HotKeyManager.shared.registerHotKeys()
-                    print("Hotkeys re-registered")
-                }
-                return
-            }
-            // Send Cmd+V using CGEvent
-            let vKeyCode: CGKeyCode = 9 // 'v'
-            let cmdFlag = CGEventFlags.maskCommand
-            let source = CGEventSource(stateID: .hidSystemState)
-            let keyDown = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: true)
-            keyDown?.flags = cmdFlag
-            let keyUp = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: false)
-            keyUp?.flags = cmdFlag
-            keyDown?.postToPid(pid)
-            usleep(10000) // 10ms delay
-            keyUp?.postToPid(pid)
-            print("CGEvent paste executed")
-            // Re-register hotkeys after a short delay
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                HotKeyManager.shared.registerHotKeys()
-                print("Hotkeys re-registered")
-            }
-        }
-
-        if isFinderFront && !cutFlag.isEmpty && finderRunning {
-            ensureSystemEventsRunning { ok in
-                if ok {
-                    performMovePaste()
-                } else {
-                    let msg = "System Events is not running or could not be launched. Grant Automation/Accessibility permissions and try again."
-                    NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: msg)
-                }
-            }
-        } else {
-            ensureSystemEventsRunning { ok in
-                if ok {
-                    performForwardPaste()
-                } else {
-                    let msg = "System Events is not running or could not be launched. Cannot forward paste via System Events."
-                    NotificationCenter.default.post(name: Notification.Name("CommandXStatusMessage"), object: msg)
-                }
             }
         }
     }
@@ -408,9 +426,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 extension AppDelegate {
     private func setupFinderMonitoring() {
         workspaceNotificationCenter = NSWorkspace.shared.notificationCenter
-        
+
+        // Remove any existing observers first to ensure idempotency
+        workspaceNotificationCenter?.removeObserver(self)
+
         // Listen for application launch notifications
-        workspaceNotificationCenter?.addObserver(self, 
+        workspaceNotificationCenter?.addObserver(self,
                                                selector: #selector(applicationDidLaunch(_:)), 
                                                name: NSWorkspace.didLaunchApplicationNotification, 
                                                object: nil)
@@ -466,23 +487,14 @@ extension AppDelegate {
     }
     
     private func showMenuBarIcon() {
-        // Menu bar icon is already created, just ensure it's visible
         if let button = statusItem?.button {
-            button.isEnabled = true
             button.image?.isTemplate = false
         }
     }
     
     private func hideMenuBarIcon() {
-        // Disable the menu bar button instead of removing it completely
-        // This keeps the app running but makes it inactive
         if let button = statusItem?.button {
-            button.isEnabled = false
             button.image?.isTemplate = true
-        }
-        // Close popover if open
-        if popover?.isShown == true {
-            popover?.performClose(nil)
         }
     }
     
